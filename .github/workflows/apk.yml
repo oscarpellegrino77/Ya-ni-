@@ -1,0 +1,394 @@
+name: Atomic Assistant APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/apk.yml'
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      LLAMA_REF: master
+    steps:
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Instalar plataforma, NDK y CMake
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-35" "build-tools;35.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
+
+      - name: Escribir el proyecto
+        run: |
+          mkdir -p  app app/src/main app/src/main/assets app/src/main/cpp app/src/main/java/com/oscar/keller app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26 app/src/main/res/values
+          cat > settings.gradle.kts <<'KELLER_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = "KellerAssistant"
+          include(":app")
+          KELLER_EOF
+          cat > build.gradle.kts <<'KELLER_EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          KELLER_EOF
+          cat > gradle.properties <<'KELLER_EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          KELLER_EOF
+          cat > app/build.gradle.kts <<'KELLER_EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+
+          android {
+              namespace = "com.oscar.keller"
+              compileSdk = 35
+              ndkVersion = "27.0.12077973"
+              defaultConfig {
+                  applicationId = "com.oscar.keller"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 2
+                  versionName = "2.0"
+                  ndk { abiFilters += listOf("arm64-v8a") }
+                  externalNativeBuild { cmake {
+                      cppFlags += "-std=c++17"
+                      arguments += listOf("-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=OFF")
+                  } }
+              }
+              externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          KELLER_EOF
+          cat > app/src/main/AndroidManifest.xml <<'KELLER_EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+           <uses-permission android:name="android.permission.INTERNET"/>
+           <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+           <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+           <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+           <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+           <queries>
+            <intent><action android:name="android.speech.RecognitionService"/></intent>
+            <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+           </queries>
+           <application android:theme="@android:style/Theme.Material.NoActionBar" android:label="Atomic Assistant" android:icon="@mipmap/ic_launcher" android:largeHeap="true" android:usesCleartextTraffic="false">
+            <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden|keyboard" android:windowSoftInputMode="adjustResize">
+             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+            </activity>
+            <service android:name=".EngineService" android:exported="false" android:foregroundServiceType="dataSync"/>
+           </application>
+          </manifest>
+          KELLER_EOF
+          cat > app/src/main/cpp/CMakeLists.txt <<'KELLER_EOF'
+          cmake_minimum_required(VERSION 3.22.1)
+          project(keller_native)
+          include(FetchContent)
+          set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+          set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+          set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
+          set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp/CMakeLists.txt")
+              add_subdirectory(llama.cpp ${CMAKE_BINARY_DIR}/llama_build)
+          else()
+              FetchContent_Declare(llama GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git GIT_TAG master GIT_SHALLOW TRUE)
+              FetchContent_MakeAvailable(llama)
+          endif()
+          add_library(keller_native SHARED native-lib.cpp)
+          find_library(log-lib log)
+          target_link_libraries(keller_native PRIVATE llama ${log-lib} android)
+          KELLER_EOF
+          cat > app/src/main/cpp/native-lib.cpp <<'KELLER_EOF'
+          #include <jni.h>
+          #include <string>
+          #include <vector>
+          #include <mutex>
+          #include <atomic>
+          #include <cstring>
+          #include "llama.h"
+
+          static llama_model* model = nullptr;
+          static llama_context* ctx = nullptr;
+          static std::mutex guard;
+          static std::atomic<bool> stopFlag{false};
+
+          // Estados: 0 ok, 1 bucle, 2 delirio, 3 prompt demasiado largo, 4 detenido, 5 error
+          static size_t utf8_complete(const std::string& s) {
+              size_t n = s.size();
+              if (!n) return 0;
+              size_t i = n; int back = 0;
+              while (i > 0 && back < 4) {
+                  unsigned char c = (unsigned char)s[i - 1];
+                  if ((c & 0xC0) == 0x80) { i--; back++; continue; }
+                  size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+                  return (n - (i - 1) < need) ? (i - 1) : n;
+              }
+              return n;
+          }
+
+          static bool is_loop(const std::string& o) {
+              size_t n = o.size();
+              if (n < 24) return false;
+              for (size_t L = 4; L <= 90 && L * 3 <= n; ++L) {
+                  if (o.compare(n - L, L, o, n - 2 * L, L) == 0 && o.compare(n - L, L, o, n - 3 * L, L) == 0) return true;
+              }
+              return false;
+          }
+
+          static bool is_delirium(const std::string& o) {
+              int cjk = 0;
+              for (unsigned char c : o) if (c >= 0xE3 && c <= 0xE9) cjk++;
+              return cjk >= 3;
+          }
+
+          extern "C" JNIEXPORT jboolean JNICALL
+          Java_com_oscar_keller_MainActivity_loadModel(JNIEnv* env, jobject, jstring path_) {
+              std::lock_guard<std::mutex> lock(guard);
+              if (ctx) { llama_free(ctx); ctx = nullptr; }
+              if (model) { llama_model_free(model); model = nullptr; }
+              const char* path = env->GetStringUTFChars(path_, nullptr);
+              llama_backend_init();
+              llama_model_params mp = llama_model_default_params();
+              mp.n_gpu_layers = 0;
+              model = llama_model_load_from_file(path, mp);
+              env->ReleaseStringUTFChars(path_, path);
+              if (!model) return JNI_FALSE;
+              llama_context_params cp = llama_context_default_params();
+              cp.n_ctx = 2048;
+              cp.n_batch = 2048;
+              cp.n_threads = 4;
+              cp.n_threads_batch = 4;
+              ctx = llama_init_from_model(model, cp);
+              if (!ctx) { llama_model_free(model); model = nullptr; return JNI_FALSE; }
+              return JNI_TRUE;
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_oscar_keller_MainActivity_stopGenerate(JNIEnv*, jobject) { stopFlag = true; }
+
+          extern "C" JNIEXPORT jint JNICALL
+          Java_com_oscar_keller_MainActivity_generate(JNIEnv* env, jobject thiz, jstring prompt_, jint maxTokens, jfloat temp, jfloat repeat) {
+              std::lock_guard<std::mutex> lock(guard);
+              if (!ctx || !model) return 5;
+              stopFlag = false;
+              jclass cls = env->GetObjectClass(thiz);
+              jmethodID cb = env->GetMethodID(cls, "onNativeToken", "([B)V");
+
+              const char* prompt = env->GetStringUTFChars(prompt_, nullptr);
+              const llama_vocab* vocab = llama_model_get_vocab(model);
+              int n = -llama_tokenize(vocab, prompt, (int)strlen(prompt), nullptr, 0, true, true);
+              if (n <= 0) { env->ReleaseStringUTFChars(prompt_, prompt); return 5; }
+              std::vector<llama_token> toks(n);
+              llama_tokenize(vocab, prompt, (int)strlen(prompt), toks.data(), n, true, true);
+              env->ReleaseStringUTFChars(prompt_, prompt);
+
+              const int n_ctx = (int)llama_n_ctx(ctx);
+              if (n + 8 >= n_ctx) return 3;
+
+              llama_memory_clear(llama_get_memory(ctx), true);
+              llama_batch batch = llama_batch_init(n + 1, 0, 1);
+              for (int i = 0; i < n; ++i) {
+                  batch.token[i] = toks[i]; batch.pos[i] = i; batch.n_seq_id[i] = 1;
+                  batch.seq_id[i][0] = 0; batch.logits[i] = (i == n - 1);
+              }
+              batch.n_tokens = n;
+              if (llama_decode(ctx, batch) != 0) { llama_batch_free(batch); return 5; }
+
+              llama_sampler* sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
+              llama_sampler_chain_add(sampler, llama_sampler_init_penalties(128, repeat, 0.1f, 0.1f));
+              llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40));
+              llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.9f, 1));
+              llama_sampler_chain_add(sampler, llama_sampler_init_temp(temp));
+              llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+              std::string out, pending;
+              int status = 0, pos = n;
+              int limit = maxTokens;
+              if (pos + limit >= n_ctx - 1) limit = n_ctx - 2 - pos;
+
+              for (int i = 0; i < limit; ++i) {
+                  if (stopFlag) { status = 4; break; }
+                  llama_token id = llama_sampler_sample(sampler, ctx, -1);
+                  if (llama_vocab_is_eog(vocab, id)) break;
+                  char piece[256];
+                  int len = llama_token_to_piece(vocab, id, piece, sizeof(piece), 0, true);
+                  if (len > 0) {
+                      out.append(piece, len);
+                      pending.append(piece, len);
+                      size_t ok = utf8_complete(pending);
+                      if (ok > 0) {
+                          jbyteArray arr = env->NewByteArray((jsize)ok);
+                          env->SetByteArrayRegion(arr, 0, (jsize)ok, (const jbyte*)pending.data());
+                          env->CallVoidMethod(thiz, cb, arr);
+                          env->DeleteLocalRef(arr);
+                          pending.erase(0, ok);
+                      }
+                      if (is_delirium(out)) { status = 2; break; }
+                      if (is_loop(out)) { status = 1; break; }
+                  }
+                  batch.n_tokens = 1; batch.token[0] = id; batch.pos[0] = pos++;
+                  batch.n_seq_id[0] = 1; batch.seq_id[0][0] = 0; batch.logits[0] = true;
+                  if (llama_decode(ctx, batch) != 0) { status = 5; break; }
+              }
+              llama_sampler_free(sampler);
+              llama_batch_free(batch);
+              return status;
+          }
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_oscar_keller_MainActivity_unloadModel(JNIEnv*, jobject) {
+              stopFlag = true;
+              std::lock_guard<std::mutex> lock(guard);
+              if (ctx) { llama_free(ctx); ctx = nullptr; }
+              if (model) { llama_model_free(model); model = nullptr; }
+          }
+          KELLER_EOF
+          cat > app/src/main/java/com/oscar/keller/MainActivity.kt <<'KELLER_EOF'
+          package com.oscar.keller
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Bundle
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import android.webkit.JavascriptInterface
+          import android.webkit.WebChromeClient
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.BufferedReader
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.io.InputStreamReader
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.security.MessageDigest
+          import java.util.Locale
+          import android.graphics.Paint
+          import android.graphics.pdf.PdfDocument
+          import android.content.ContentValues
+          import android.provider.MediaStore
+          import android.os.Environment
+          import java.util.concurrent.atomic.AtomicInteger
+
+          class MainActivity : Activity() {
+              private lateinit var web: WebView
+              private val modelName = "modelo.gguf"
+              private val modelFile get() = File(getExternalFilesDir(null), "models/$modelName")
+              private val wsDir get() = File(filesDir, "workspace").apply { mkdirs() }
+              private val prefs by lazy { getSharedPreferences("keller", MODE_PRIVATE) }
+
+              @Volatile private var loaded = false
+              @Volatile private var busy = false
+              @Volatile private var userStop = false
+              @Volatile private var sink: ((String) -> Unit)? = null
+
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+              private val ttsPending = AtomicInteger(0)
+              private var recognizer: SpeechRecognizer? = null
+
+              external fun loadModel(path: String): Boolean
+              external fun generate(prompt: String, maxTokens: Int, temp: Float, repeat: Float): Int
+              external fun stopGenerate()
+              external fun unloadModel()
+              fun onNativeToken(b: ByteArray) { sink?.invoke(String(b, Charsets.UTF_8)) }
+              companion object { init { System.loadLibrary("keller_native") } }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  web = WebView(this)
+                  web.settings.javaScriptEnabled = true
+                  web.settings.domStorageEnabled = true
+                  web.settings.allowFileAccess = true
+                  web.webChromeClient = WebChromeClient()
+                  web.webViewClient = WebViewClient()
+                  web.addJavascriptInterface(Bridge(), "Keller")
+                  setContentView(web)
+                  web.loadUrl("file:///android_asset/index.html")
+                  val need = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                  if (android.os.Build.VERSION.SDK_INT >= 33) need += Manifest.permission.POST_NOTIFICATIONS
+                  requestPermissions(need.toTypedArray(), 1)
+                  tts = TextToSpeech(this) { st ->
+                      if (st == TextToSpeech.SUCCESS) {
+                          val t = tts!!
+                          var r = t.setLanguage(Locale("es", "US"))
+                          if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) r = t.setLanguage(Locale("es", "ES"))
+                          ttsReady = true
+                          t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                              override fun onStart(id: String?) { ev("tts", JSONObject().put("state", "speaking")) }
+                              override fun onDone(id: String?) { if (ttsPending.decrementAndGet() <= 0) { ttsPending.set(0); ev("tts", JSONObject().put("state", "idle")) } }
+                              @Deprecated("x") override fun onError(id: String?) { if (ttsPending.decrementAndGet() <= 0) { ttsPending.set(0); ev("tts", JSONObject().put("state", "idle")) } }
+                          })
+                      }
+                  }
+              }
+
+              // ---------- utilidades ----------
+              private fun ev(name: String, data: JSONObject) {
+                  runOnUiThread { web.evaluateJavascript("K.on(${JSONObject.quote(name)},$data)", null) }
+              }
+
+              private fun speakNow(text: String) {
+                  val t = text.trim()
+                  if (!ttsReady || t.isEmpty()) return
+                  ttsPending.incrementAndGet()
+                  tts?.speak(t, TextToSpeech.QUEUE_ADD, null, "u" + System.nanoTime())
+              }
+
+              private fun stopSpeak() { tts?.stop(); ttsPending.set(0); ev("tts", JSONObject().put("state", "idle")) }
+
+              private inner class Speaker(private val on: Boolean) {
+                  private val buf = StringBuilder()
+                  fun feed(t: String) {
+                      if (!on) return
+                      buf.append(t)
+                      while (true) {
+                          val m = Regex("[.!?…\\n]").find(buf) ?: break
+                          val end = m.range.last + 1
+                          if (end < 12 && buf.length < 40) break
+                          speakNow(buf.substring(0, end)); buf.delete(0, end)
+                      }
+                  }
+                  fun flush() { if (on && buf.isNotBlank()) speakNow(buf.toString()); buf.setLength(0) }
+                  fun reset() { buf.setLength(0); if (on) stopSpeak() }
+              }
+
+              private fun chatml(msgs: JSONArray): String {
+                  val budget = 3200
+                  val parts = ArrayList<Pair<String, String>>()
+                  for (i in 0 until msgs.length()) { val o = msgs.getJSONObject(i); parts.add(o.getString("role") to o.getString("content")) }
+                  val sys = parts.firstOrNull { it.first == "system" }
+                  val rest = parts.filter { it.first != "system" }
+                  var used = sys?.second?.length ?: 0
+                  val keep = ArrayList<Pair<String, String>>()
+                  for (p in rest.reversed()) { if (used + p.second.length > budget && keep.isNotEmpty()) break; used += p.second.length; keep.add(0, p) }
+                  val sb = StringBuilder()
+                  if (sys != null) sb.append("<|im_start|>system\n").append(sys.second).append("<|im_end|>\n")
+                  for (p in keep) sb.append("<|im_start|>").append(p.first).append("\n").append(p.second).append("<|im_end|>\n")
+                  sb.append("<|im_start|>assistant\n")
+                  return sb.toString()
+              }
+
+              // ---------- generación local con castigo ----------
+              private fun localGen(id: Int, r: JSONObject, sp: Speaker): String? {
+                  val prompt = chatml(r.getJSONArray("messages"))
+                  val max = if (r.optBoolean("long")) 700 else 200
+                  val strict = r.optInt("strict").coe
